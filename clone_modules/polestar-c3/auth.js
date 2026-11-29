@@ -10,6 +10,16 @@ const CLIENT_ID = 'lp8dyrd_10';
 const REDIRECT_URI = 'polestar-explore://explore.polestar.com';
 const SCOPES = 'openid profile email customer:attributes customer:attributes:write';
 
+// Since late November 2026 Polestar ID (PingFederate) hands the login over to a
+// Keycloak realm on auth.polestar.com. That page embeds a `kcContext` object
+// with the form target in `loginAction` and the page type in `pageId`.
+// Ported from kildahldev/unofficial-polestar-api#47.
+const KC_LOGIN_ACTION_RE = /"loginAction"\s*:\s*"([^"]+)"/;
+const KC_PAGE_ID_RE = /"pageId"\s*:\s*"([^"]+)"/;
+const KC_INVALID_CREDENTIALS = 'Invalid username or password';
+const MAX_REDIRECTS = 10;
+const AUTH_TIMEOUT_MS = 30000;
+
 function b64url(buf) {
     return buf.toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
@@ -24,6 +34,83 @@ function generateState() {
     return b64url(crypto.randomBytes(32));
 }
 
+/** Undo the JS/HTML escaping Keycloak applies to URLs inside `kcContext`. */
+function unescapeJsUrl(value) {
+    return value
+        .replace(/\\\//g, '/')
+        .replace(/\\u0026/gi, '&')
+        .replace(/&(?:amp|#38|#x26);/gi, '&');
+}
+
+function kcPageId(text) {
+    const m = text.match(KC_PAGE_ID_RE);
+    return m ? m[1] : null;
+}
+
+function isRedirect(status) {
+    return [301, 302, 303, 307, 308].includes(status);
+}
+
+function isHttpUrl(url) {
+    return /^https?:\/\//i.test(url);
+}
+
+function bodyText(res) {
+    return typeof res.data === 'string' ? res.data : '';
+}
+
+/**
+ * Minimal cookie jar. The login now hops between polestarid.eu.polestar.com
+ * and auth.polestar.com, so cookies must go back only to the host (or parent
+ * domain) that set them.
+ */
+class CookieJar {
+    constructor() { this._cookies = new Map(); }
+
+    store(url, res) {
+        const setCookie = res && res.headers && res.headers['set-cookie'];
+        if (!setCookie) return;
+        const host = new URL(url).hostname.toLowerCase();
+        for (const line of [].concat(setCookie)) {
+            const parts = line.split(';');
+            const pair = parts.shift();
+            const eq = pair.indexOf('=');
+            if (eq < 1) continue;
+            const name = pair.slice(0, eq).trim();
+            const value = pair.slice(eq + 1).trim();
+            let domain = host;
+            let hostOnly = true;
+            let expired = false;
+            for (const attr of parts) {
+                const i = attr.indexOf('=');
+                const key = (i < 0 ? attr : attr.slice(0, i)).trim().toLowerCase();
+                const val = i < 0 ? '' : attr.slice(i + 1).trim();
+                if (key === 'domain' && val) {
+                    domain = val.replace(/^\./, '').toLowerCase();
+                    hostOnly = false;
+                } else if (key === 'max-age') {
+                    if (Number(val) <= 0) expired = true;
+                } else if (key === 'expires') {
+                    const t = Date.parse(val);
+                    if (!Number.isNaN(t) && t <= Date.now()) expired = true;
+                }
+            }
+            const id = `${domain}|${name}`;
+            if (expired) this._cookies.delete(id);
+            else this._cookies.set(id, { name, value, domain, hostOnly });
+        }
+    }
+
+    header(url) {
+        const host = new URL(url).hostname.toLowerCase();
+        const out = [];
+        for (const c of this._cookies.values()) {
+            if (host === c.domain || (!c.hostOnly && host.endsWith(`.${c.domain}`))) out.push(`${c.name}=${c.value}`);
+        }
+        return out.join('; ');
+    }
+}
+
 /**
  * A refresh that the identity provider rejected outright (expired, revoked,
  * rotated away). Anything else — network trouble, a 5xx — is transient: the
@@ -31,6 +118,13 @@ function generateState() {
  * falling back to a password login that would fail for the same reason.
  */
 class RefreshRejectedError extends Error {}
+
+/**
+ * Polestar ID wants something more than the password (e.g. a one-time code by
+ * SMS or e-mail). The app cannot answer that; the user has to sign in once at
+ * polestar.com and then retry.
+ */
+class MfaRequiredError extends Error {}
 
 class AuthManager {
     /**
@@ -160,28 +254,48 @@ class AuthManager {
             response_mode: 'query',
         };
 
-        // Step 1: follow through to login form, collecting cookies.
-        const jar = [];
-        const collectCookies = (res) => {
-            const sc = res.headers && res.headers['set-cookie'];
-            if (sc) for (const c of sc) jar.push(c.split(';')[0]);
+        // Step 1: follow through to the login form, keeping cookies per host.
+        const jar = new CookieJar();
+        const send = async (method, url, { query, form } = {}) => {
+            const headers = {};
+            const cookie = jar.header(url);
+            if (cookie) headers.cookie = cookie;
+            const config = { maxRedirects: 0, validateStatus: () => true, timeout: AUTH_TIMEOUT_MS, headers };
+            if (query) config.params = query;
+            let res;
+            if (method === 'post') {
+                headers['content-type'] = 'application/x-www-form-urlencoded';
+                res = await axios.post(url, qs.stringify(form), config);
+            } else {
+                res = await axios.get(url, config);
+            }
+            jar.store(url, res);
+            return res;
         };
-        const cookieHeader = () => jar.join('; ');
+        const cookieHeader = () => jar.header(OIDC_PROVIDER);
+        const collectCookies = (res) => jar.store(OIDC_PROVIDER, res);
 
-        let r = await axios.get(this._authEndpoint, {
-            params,
-            maxRedirects: 0,
-            validateStatus: () => true,
-        });
-        collectCookies(r);
-        // Follow redirects manually so we can keep cookies.
-        while (r.status >= 300 && r.status < 400 && r.headers.location) {
-            const loc = r.headers.location.startsWith('http') ? r.headers.location : OIDC_PROVIDER + r.headers.location;
-            r = await axios.get(loc, { maxRedirects: 0, validateStatus: () => true, headers: { cookie: cookieHeader() } });
-            collectCookies(r);
+        let pageUrl = this._authEndpoint;
+        let r = await send('get', pageUrl, { query: params });
+        // Follow redirects manually so we can keep cookies. Relative targets are
+        // resolved against the page that sent them — the chain crosses hosts.
+        for (let i = 0; isRedirect(r.status) && r.headers.location; i++) {
+            if (i >= MAX_REDIRECTS) throw new Error('Too many redirects before the login page');
+            const loc = new URL(r.headers.location, pageUrl).toString();
+            if (!isHttpUrl(loc)) break;
+            pageUrl = loc;
+            r = await send('get', pageUrl);
         }
 
-        const html = typeof r.data === 'string' ? r.data : '';
+        const html = bodyText(r);
+
+        const kc = html.match(KC_LOGIN_ACTION_RE);
+        if (kc) {
+            const loginAction = new URL(unescapeJsUrl(kc[1]), pageUrl).toString();
+            return this._authorizeKeycloak(send, loginAction, email, password);
+        }
+
+        // Legacy PingFederate login form.
         const m = html.match(/(?:url|action)\s*:\s*"([^"]+)"/);
         if (!m) throw new Error(`Auth page did not contain resume URL (status ${r.status})`);
         const resumeUrl = m[1].startsWith('http') ? m[1] : OIDC_PROVIDER + m[1];
@@ -226,6 +340,50 @@ class AuthManager {
         }
 
         if (!code) throw new Error(`No auth code in redirect: ${location}`);
+        return code;
+    }
+
+    /**
+     * Log in on the Keycloak page and follow the redirects back to the app:
+     * Keycloak -> PingFederate (/sp/.../cb.openid) -> PingFederate resume ->
+     * app redirect URI carrying ?code=.
+     */
+    async _authorizeKeycloak(send, loginAction, email, password) {
+        let r = await send('post', loginAction, { form: { username: email, password, credentialId: '' } });
+
+        if (!isRedirect(r.status)) {
+            const text = bodyText(r);
+            const pageId = kcPageId(text);
+            if (text.includes(KC_INVALID_CREDENTIALS)) throw new Error('Invalid username or password');
+            if (pageId && pageId !== 'login') {
+                throw new MfaRequiredError(
+                    `Polestar ID asked for an additional step after the password (${pageId}), `
+                    + 'e.g. a one-time code. Sign in once at polestar.com with the same account, then retry.',
+                );
+            }
+            throw new Error(`Keycloak login failed (status ${r.status}, page ${pageId || 'unknown'})`);
+        }
+
+        let current = loginAction;
+        let location = '';
+        let done = false;
+        for (let i = 0; i < MAX_REDIRECTS; i++) {
+            location = new URL(r.headers.location || '', current).toString();
+            if (!isHttpUrl(location) || location.startsWith(REDIRECT_URI)) { done = true; break; }
+            current = location;
+            r = await send('get', current);
+            if (!isRedirect(r.status)) { done = true; break; }
+        }
+        if (!done) throw new Error('Too many redirects after Keycloak login');
+
+        let code = null;
+        try { code = new URL(location).searchParams.get('code'); } catch (_) { /* no usable URL */ }
+        if (!code || isHttpUrl(location)) {
+            // Never log the query string: it can carry session identifiers.
+            let where = location;
+            try { const u = new URL(location); where = `${u.host}${u.pathname}`; } catch (_) { /* keep as is */ }
+            throw new Error(`No auth code after Keycloak login (status ${r.status}, at ${where})`);
+        }
         return code;
     }
 
@@ -284,4 +442,4 @@ class AuthManager {
     }
 }
 
-module.exports = { AuthManager, RefreshRejectedError, CLIENT_ID, REDIRECT_URI };
+module.exports = { AuthManager, RefreshRejectedError, MfaRequiredError, CLIENT_ID, REDIRECT_URI, unescapeJsUrl };
