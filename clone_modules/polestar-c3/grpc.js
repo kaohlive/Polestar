@@ -1,6 +1,7 @@
 'use strict';
 
 const http2 = require('http2');
+const zlib = require('zlib');
 
 const USER_AGENT = 'grpc-java-okhttp/1.68.2';
 
@@ -12,15 +13,33 @@ function frameMessage(payload) {
     return frame;
 }
 
-function parseFrames(buf) {
+/**
+ * Return the payload of one gRPC message frame, decompressed if needed.
+ *
+ * We advertise `grpc-accept-encoding: identity,gzip`, so the server may send a
+ * frame with the compressed flag set and the codec named in the response's
+ * `grpc-encoding` header. The invocation service (lock, unlock, ...) does this:
+ * without decompression the gzip magic byte 0x1f is read as a protobuf tag with
+ * wire type 7 and decoding fails with "Unknown wire type 7", even though the
+ * car has already carried out the command.
+ */
+function decodeFramePayload(flag, payload, encoding) {
+    if (flag === 0) return payload;
+    const enc = String(encoding || 'gzip').toLowerCase();
+    if (enc === 'gzip') return zlib.gunzipSync(payload);
+    if (enc === 'deflate') return zlib.inflateSync(payload);
+    if (enc === 'identity') return payload;
+    throw new Error(`Unsupported gRPC message encoding: ${enc}`);
+}
+
+function parseFrames(buf, encoding) {
     const messages = [];
     let pos = 0;
     while (pos + 5 <= buf.length) {
         const compressed = buf[pos];
         const len = buf.readUInt32BE(pos + 1);
         if (pos + 5 + len > buf.length) break;
-        if (compressed !== 0) throw new Error('Compressed gRPC frames not supported');
-        messages.push(buf.slice(pos + 5, pos + 5 + len));
+        messages.push(decodeFramePayload(compressed, buf.slice(pos + 5, pos + 5 + len), encoding));
         pos += 5 + len;
     }
     return messages;
@@ -115,7 +134,13 @@ function unaryUnary(session, method, requestBytes, metadata = {}, { timeoutMs = 
                 finish(reject, new Error(`gRPC ${method} returned empty body; ${dump}`));
                 return;
             }
-            const frames = parseFrames(body);
+            let frames;
+            try {
+                frames = parseFrames(body, respHeaders && respHeaders['grpc-encoding']);
+            } catch (err) {
+                finish(reject, new Error(`gRPC ${method}: ${err.message}`));
+                return;
+            }
             if (frames.length === 0) {
                 finish(reject, new Error(`gRPC ${method} body (${body.length}B) not parseable as gRPC frames; hex=${body.toString('hex').slice(0, 80)}…`));
                 return;
@@ -181,7 +206,13 @@ function serverStreamFirst(session, method, requestBytes, metadata = {}, { timeo
             if (buffered.length < 5) return;
             const len = buffered.readUInt32BE(1);
             if (buffered.length < 5 + len) return;
-            const frame = buffered.slice(5, 5 + len);
+            let frame;
+            try {
+                frame = decodeFramePayload(buffered[0], buffered.slice(5, 5 + len), respHeaders && respHeaders['grpc-encoding']);
+            } catch (err) {
+                finish(reject, new Error(`gRPC ${method}: ${err.message}`));
+                return;
+            }
             finish(resolve, frame);
         });
 
@@ -206,4 +237,4 @@ function serverStreamFirst(session, method, requestBytes, metadata = {}, { timeo
     });
 }
 
-module.exports = { connect, unaryUnary, serverStreamFirst, frameMessage, parseFrames };
+module.exports = { connect, unaryUnary, serverStreamFirst, frameMessage, parseFrames, decodeFramePayload };
