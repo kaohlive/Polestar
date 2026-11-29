@@ -96,3 +96,18 @@ test('unaryUnary decompresses a gzip frame', async () => {
 test('parseFrames rejects an unknown encoding clearly', () => {
     assert.throws(() => grpc.parseFrames(frame(Buffer.from('x'), true), 'snappy'), /Unsupported gRPC message encoding: snappy/);
 });
+
+test('parseFrames with a limit ignores a broken later frame', () => {
+    const good = frame(Buffer.from('first'), true);
+    // compressed flag set, but the payload is not gzip
+    const junk = Buffer.from('not gzip at all');
+    const broken = Buffer.concat([Buffer.from([1, 0, 0, 0, junk.length]), junk]);
+    const [first] = grpc.parseFrames(Buffer.concat([good, broken]), 'gzip', 1);
+    assert.equal(first.toString(), 'first');
+    assert.throws(() => grpc.parseFrames(Buffer.concat([good, broken]), 'gzip'));
+});
+
+test('a frame that inflates beyond the limit is refused', () => {
+    const bomb = frame(Buffer.alloc(5 * 1024 * 1024), true);
+    assert.throws(() => grpc.parseFrames(bomb, 'gzip'), /exceed|RangeError|buffer/i);
+});

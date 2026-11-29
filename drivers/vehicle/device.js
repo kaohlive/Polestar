@@ -215,8 +215,30 @@ class PolestarVehicle extends Device {
         return new PolestarC3Compat(email, () => this.homey.app.getPassword(), {
             tokens: this._loadSession(),
             onTokens: (tokens) => this._saveSession(tokens),
-            onEvent: (type, detail) => this.homey.app.logAuth(type, this.name, detail),
+            onEvent: (type, detail) => {
+                this.homey.app.logAuth(type, this.name, detail);
+                // A login only the user can unblock (wrong password, one-time
+                // code, terms): stop trying, also when it happens mid-poll.
+                if (type === 'password_login_failed' && detail && detail.requiresUser) {
+                    this._markLoginBlocked(detail.code).catch(() => {});
+                }
+            },
         });
+    }
+
+    /**
+     * Stop all automatic login attempts until the user repairs the device.
+     * Retrying would post the password again: more one-time codes sent, or
+     * Keycloak locking the account after repeated wrong passwords.
+     */
+    async _markLoginBlocked(code) {
+        if (this._loginBlocked) return;
+        this._loginBlocked = code || 'LOGIN_ACTION_REQUIRED';
+        if (this._reconnectTimer) { try { this.homey.clearTimeout(this._reconnectTimer); } catch (_) {} this._reconnectTimer = null; }
+        const message = code === 'INVALID_CREDENTIALS'
+            ? { en: 'Polestar ID rejected the password — repair this device', nl: 'Polestar ID weigert het wachtwoord — repareer dit apparaat', no: 'Polestar ID avviste passordet — reparer enheten' }
+            : { en: 'Polestar ID needs a sign-in at polestar.com first, then repair this device', nl: 'Polestar ID vraagt eerst een aanmelding op polestar.com, repareer daarna dit apparaat', no: 'Polestar ID krever innlogging på polestar.com først, reparer deretter enheten' };
+        await this.setUnavailable(this.homey.__(message)).catch(() => {});
     }
 
     async _connect() {
@@ -234,6 +256,7 @@ class PolestarVehicle extends Device {
      * the stored refresh token first, so this rarely costs a password login.
      */
     async attemptReLogin() {
+        if (this._loginBlocked) return;
         if (this._reLoginInProgress) {
             this.homey.app.log('Re-login already in progress, skipping', this.name, 'DEBUG');
             return;
@@ -252,6 +275,7 @@ class PolestarVehicle extends Device {
     /** Called after a repair stored new credentials: start a fresh session. */
     async onCredentialsChanged() {
         await this.clearSession();
+        this._loginBlocked = null;
         this._reconnectAttempt = 0;
         try {
             await this._connect();
@@ -263,7 +287,7 @@ class PolestarVehicle extends Device {
     }
 
     _scheduleReconnect() {
-        if (this._destroyed) return;
+        if (this._destroyed || this._loginBlocked) return;
         const attempt = this._reconnectAttempt || 0;
         const delay = RECONNECT_DELAYS[Math.min(attempt, RECONNECT_DELAYS.length - 1)];
         this._reconnectAttempt = attempt + 1;
@@ -278,6 +302,7 @@ class PolestarVehicle extends Device {
                 await this._startRunning();
             } catch (err) {
                 this.homey.app.log('Login attempt failed', this.name, 'ERROR', err);
+                if (err && err.requiresUser) { await this._markLoginBlocked(err.code); return; }
                 this._scheduleReconnect();
             }
         }, delay);
@@ -298,6 +323,7 @@ class PolestarVehicle extends Device {
             // Used to be a silent dead end until the next app restart. Now the
             // device says why and keeps retrying.
             this.homey.app.log('Could not login. Please check your credentials or try again later', this.name, 'ERROR', err);
+            if (err && err.requiresUser) { await this._markLoginBlocked(err.code); return; }
             const needsRepair = /repair the device|No password stored|Invalid username or password/.test(err.message || '');
             await this.setUnavailable(needsRepair
                 ? this.homey.__({ en: 'Login required — repair this device', nl: 'Opnieuw inloggen nodig — repareer dit apparaat', no: 'Innlogging kreves — reparer enheten' })

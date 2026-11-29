@@ -120,11 +120,66 @@ class CookieJar {
 class RefreshRejectedError extends Error {}
 
 /**
+ * A login failure that retrying cannot fix: the user has to act first (fix
+ * the password, enter a code, accept terms on polestar.com). `requiresUser`
+ * tells the device to stop automatic login attempts — posting the password
+ * again would only send more one-time codes or trip Keycloak's lockout.
+ */
+class LoginActionRequiredError extends Error {
+    constructor(message, code) {
+        super(message);
+        this.code = code;
+        this.requiresUser = true;
+    }
+}
+
+/** Wrong e-mail/password, or the account is locked. Message keeps the
+ *  'Invalid username or password' prefix that callers match on. */
+class InvalidCredentialsError extends LoginActionRequiredError {
+    constructor(detail) {
+        super(`Invalid username or password${detail ? ` (Polestar ID: ${detail})` : ''}`, 'INVALID_CREDENTIALS');
+    }
+}
+
+/**
  * Polestar ID wants something more than the password (e.g. a one-time code by
  * SMS or e-mail). The app cannot answer that; the user has to sign in once at
  * polestar.com and then retry.
  */
-class MfaRequiredError extends Error {}
+class MfaRequiredError extends LoginActionRequiredError {
+    constructor(message) { super(message, 'MFA_REQUIRED'); }
+}
+
+// Keycloak pages that ask for a code or second factor.
+const KC_MFA_PAGE_RE = /otp|totp|code|authenticator|webauthn|recovery/i;
+// Keycloak pages that are about this login attempt, not about the account:
+// expired form, lost cookie, generic error. Retrying later can succeed.
+const KC_TRANSIENT_PAGES = new Set(['error', 'login-page-expired', 'info']);
+
+/** The kcContext message ({ summary, type }), if the page carries one. */
+function kcMessage(text) {
+    const m = text.match(/"message"\s*:\s*\{([^}]*)\}/);
+    if (!m) return null;
+    const summary = (m[1].match(/"summary"\s*:\s*"([^"]*)"/) || [])[1] || null;
+    const type = (m[1].match(/"type"\s*:\s*"([^"]*)"/) || [])[1] || null;
+    return { summary, type };
+}
+
+/** host + path only: query strings in this flow can carry session identifiers. */
+function safeWhere(url) {
+    try { const u = new URL(url); return `${u.host}${u.pathname}`; } catch (_) { return 'unknown'; }
+}
+
+/** `error` / `error_description` from an OAuth redirect, if present. */
+function oauthError(url) {
+    try {
+        const u = new URL(url);
+        const error = u.searchParams.get('error');
+        if (!error) return null;
+        const desc = u.searchParams.get('error_description');
+        return desc ? `${error}: ${desc}` : error;
+    } catch (_) { return null; }
+}
 
 class AuthManager {
     /**
@@ -142,6 +197,10 @@ class AuthManager {
         this._authEndpoint = null;
         this._tokenEndpoint = null;
         this._renewing = null;
+        // Set once a password login failed in a way only the user can fix.
+        // Every later attempt on this instance fails fast with the same error
+        // instead of posting the password again.
+        this._blocked = null;
     }
 
     get accessToken() { return this._tokens ? this._tokens.access_token : null; }
@@ -215,6 +274,7 @@ class AuthManager {
     }
 
     async _passwordLogin(reason, phase) {
+        if (this._blocked) throw this._blocked;
         let password = null;
         try {
             password = typeof this._password === 'function' ? await this._password() : this._password;
@@ -229,7 +289,12 @@ class AuthManager {
         try {
             await this._fullAuth(this._email, password);
         } catch (err) {
-            this._emit('password_login_failed', { phase, reason, error: err.message });
+            if (err && err.requiresUser) this._blocked = err;
+            this._emit('password_login_failed', {
+                phase, reason, error: err.message,
+                ...(err && err.code ? { code: err.code } : {}),
+                ...(err && err.requiresUser ? { requiresUser: true } : {}),
+            });
             throw err;
         }
         this._emit('password_login', { phase, reason });
@@ -272,17 +337,19 @@ class AuthManager {
             jar.store(url, res);
             return res;
         };
-        const cookieHeader = () => jar.header(OIDC_PROVIDER);
-        const collectCookies = (res) => jar.store(OIDC_PROVIDER, res);
-
         let pageUrl = this._authEndpoint;
         let r = await send('get', pageUrl, { query: params });
         // Follow redirects manually so we can keep cookies. Relative targets are
         // resolved against the page that sent them — the chain crosses hosts.
-        for (let i = 0; isRedirect(r.status) && r.headers.location; i++) {
+        for (let i = 0; isRedirect(r.status); i++) {
             if (i >= MAX_REDIRECTS) throw new Error('Too many redirects before the login page');
+            if (!r.headers.location) throw new Error(`Redirect without a location before the login page (status ${r.status}, at ${safeWhere(pageUrl)})`);
             const loc = new URL(r.headers.location, pageUrl).toString();
-            if (!isHttpUrl(loc)) break;
+            if (!isHttpUrl(loc)) {
+                // Straight back to the app without a login page: only happens on an error.
+                const error = oauthError(loc);
+                throw new Error(`Polestar ID refused the login request${error ? ` (${error})` : ''}`);
+            }
             pageUrl = loc;
             r = await send('get', pageUrl);
         }
@@ -292,55 +359,35 @@ class AuthManager {
         const kc = html.match(KC_LOGIN_ACTION_RE);
         if (kc) {
             const loginAction = new URL(unescapeJsUrl(kc[1]), pageUrl).toString();
-            return this._authorizeKeycloak(send, loginAction, email, password);
+            return this._authorizeKeycloak(send, loginAction, email, password, state);
         }
 
         // Legacy PingFederate login form.
         const m = html.match(/(?:url|action)\s*:\s*"([^"]+)"/);
         if (!m) throw new Error(`Auth page did not contain resume URL (status ${r.status})`);
-        const resumeUrl = m[1].startsWith('http') ? m[1] : OIDC_PROVIDER + m[1];
+        const resumeUrl = new URL(m[1], pageUrl).toString();
 
         // Step 2: post credentials.
-        r = await axios.post(resumeUrl, qs.stringify({ 'pf.username': email, 'pf.pass': password }), {
-            params,
-            headers: {
-                'content-type': 'application/x-www-form-urlencoded',
-                cookie: cookieHeader(),
-            },
-            maxRedirects: 0,
-            validateStatus: () => true,
-        });
-        collectCookies(r);
+        r = await send('post', resumeUrl, { query: params, form: { 'pf.username': email, 'pf.pass': password } });
 
         if (r.status !== 302 && r.status !== 303) {
             const body = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
-            if (body.includes('ERR001')) throw new Error('Invalid username or password');
+            if (body.includes('ERR001')) throw new InvalidCredentialsError();
             throw new Error(`Auth failed with status ${r.status}`);
         }
 
-        let location = r.headers.location || '';
-        let parsed = new URL(location, OIDC_PROVIDER);
-        let code = parsed.searchParams.get('code');
-        const uid = parsed.searchParams.get('uid');
+        let location = new URL(r.headers.location || '', resumeUrl).toString();
+        const uid = new URL(location).searchParams.get('uid');
 
         // Terms & Conditions flow.
-        if (!code && uid) {
-            r = await axios.post(resumeUrl, qs.stringify({ 'pf.submit': 'true', subject: uid }), {
-                params,
-                headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: cookieHeader() },
-                maxRedirects: 0,
-                validateStatus: () => true,
-            });
-            collectCookies(r);
+        if (!new URL(location).searchParams.get('code') && uid) {
+            r = await send('post', resumeUrl, { query: params, form: { 'pf.submit': 'true', subject: uid } });
             if (r.status === 302 || r.status === 303) {
-                location = r.headers.location || '';
-                parsed = new URL(location, OIDC_PROVIDER);
-                code = parsed.searchParams.get('code');
+                location = new URL(r.headers.location || '', resumeUrl).toString();
             }
         }
 
-        if (!code) throw new Error(`No auth code in redirect: ${location}`);
-        return code;
+        return this._codeFromRedirect(location, state, r.status);
     }
 
     /**
@@ -348,45 +395,100 @@ class AuthManager {
      * Keycloak -> PingFederate (/sp/.../cb.openid) -> PingFederate resume ->
      * app redirect URI carrying ?code=.
      */
-    async _authorizeKeycloak(send, loginAction, email, password) {
+    async _authorizeKeycloak(send, loginAction, email, password, state) {
         let r = await send('post', loginAction, { form: { username: email, password, credentialId: '' } });
 
-        if (!isRedirect(r.status)) {
-            const text = bodyText(r);
-            const pageId = kcPageId(text);
-            if (text.includes(KC_INVALID_CREDENTIALS)) throw new Error('Invalid username or password');
-            if (pageId && pageId !== 'login') {
-                throw new MfaRequiredError(
-                    `Polestar ID asked for an additional step after the password (${pageId}), `
-                    + 'e.g. a one-time code. Sign in once at polestar.com with the same account, then retry.',
-                );
-            }
-            throw new Error(`Keycloak login failed (status ${r.status}, page ${pageId || 'unknown'})`);
-        }
+        if (!isRedirect(r.status)) this._throwForKeycloakPage(r);
 
         let current = loginAction;
         let location = '';
+        let lastResume = null;
+        let acceptedTerms = false;
         let done = false;
         for (let i = 0; i < MAX_REDIRECTS; i++) {
-            location = new URL(r.headers.location || '', current).toString();
+            if (!r.headers.location) throw new Error(`Redirect without a location after Keycloak login (status ${r.status}, at ${safeWhere(current)})`);
+            location = new URL(r.headers.location, current).toString();
             if (!isHttpUrl(location) || location.startsWith(REDIRECT_URI)) { done = true; break; }
-            current = location;
-            r = await send('get', current);
-            if (!isRedirect(r.status)) { done = true; break; }
-        }
-        if (!done) throw new Error('Too many redirects after Keycloak login');
 
-        let code = null;
-        try { code = new URL(location).searchParams.get('code'); } catch (_) { /* no usable URL */ }
-        if (!code || isHttpUrl(location)) {
-            // Never log the query string: it can carry session identifiers.
-            let where = location;
-            try { const u = new URL(location); where = `${u.host}${u.pathname}`; } catch (_) { /* keep as is */ }
-            throw new Error(`No auth code after Keycloak login (status ${r.status}, at ${where})`);
+            // PingFederate's Terms & Conditions step: a redirect carrying ?uid=
+            // but no code, answered by posting to the resume endpoint. Same
+            // handshake as on the old login form; on this path it has not been
+            // seen live yet.
+            const target = new URL(location);
+            if (target.searchParams.get('uid') && !target.searchParams.get('code') && !acceptedTerms) {
+                if (!lastResume) {
+                    throw new LoginActionRequiredError('Polestar ID wants new terms accepted — sign in once at polestar.com, then retry', 'TERMS');
+                }
+                acceptedTerms = true;
+                current = lastResume;
+                r = await send('post', lastResume, { form: { 'pf.submit': 'true', subject: target.searchParams.get('uid') } });
+                if (!isRedirect(r.status)) break;
+                continue;
+            }
+
+            current = location;
+            if (/\/resume\//.test(target.pathname)) lastResume = location;
+            r = await send('get', current);
+            if (!isRedirect(r.status)) {
+                // A Keycloak page instead of a redirect: a required action or an error.
+                if (kcPageId(bodyText(r))) this._throwForKeycloakPage(r);
+                done = true;
+                break;
+            }
         }
-        return code;
+        if (!done && isRedirect(r.status)) throw new Error('Too many redirects after Keycloak login');
+
+        return this._codeFromRedirect(location, state, r.status);
     }
 
+    /** Turn a Keycloak page shown instead of a redirect into the right error. */
+    _throwForKeycloakPage(r) {
+        const text = bodyText(r);
+        const pageId = kcPageId(text);
+        const message = kcMessage(text);
+        const summary = message && message.summary;
+
+        if (pageId === 'login' || text.includes(KC_INVALID_CREDENTIALS)) {
+            // The login form again, with an error: wrong password or account
+            // locked. Matched on the page type, not on the (localized) text.
+            if ((message && message.type === 'error') || text.includes(KC_INVALID_CREDENTIALS)) {
+                throw new InvalidCredentialsError(summary);
+            }
+            throw new Error(`Keycloak showed the login form again (status ${r.status})`);
+        }
+        if (pageId && KC_TRANSIENT_PAGES.has(pageId)) {
+            throw new Error(`Keycloak login interrupted (${pageId}${summary ? `: ${summary}` : ''})`);
+        }
+        if (pageId && KC_MFA_PAGE_RE.test(pageId)) {
+            throw new MfaRequiredError(
+                `Polestar ID asked for a one-time code or second factor (${pageId}). `
+                + 'Sign in once at polestar.com with the same account, then repair the device.',
+            );
+        }
+        if (pageId) {
+            // Required actions (terms, update password, verify e-mail, ...) and
+            // anything unknown: something the user must do on polestar.com.
+            throw new LoginActionRequiredError(
+                `Polestar ID asked for an extra step (${pageId}${summary ? `: ${summary}` : ''}). `
+                + 'Sign in once at polestar.com with the same account, then repair the device.',
+                'LOGIN_STEP',
+            );
+        }
+        throw new Error(`Keycloak login failed (status ${r.status}, page unknown)`);
+    }
+
+    /** Extract the code from the final app redirect, checking state and errors. */
+    _codeFromRedirect(location, state, status) {
+        const error = oauthError(location);
+        if (error) throw new Error(`Polestar ID returned an error: ${error}`);
+        let url = null;
+        try { url = new URL(location); } catch (_) { /* handled below */ }
+        const code = url && !isHttpUrl(location) ? url.searchParams.get('code') : null;
+        if (!code) throw new Error(`No auth code after login (status ${status}, at ${safeWhere(location)})`);
+        const returned = url.searchParams.get('state');
+        if (returned !== null && returned !== state) throw new Error('Login response state does not match the request');
+        return code;
+    }
     async _exchange(code, verifier) {
         const r = await axios.post(this._tokenEndpoint, qs.stringify({
             grant_type: 'authorization_code',
@@ -442,4 +544,4 @@ class AuthManager {
     }
 }
 
-module.exports = { AuthManager, RefreshRejectedError, MfaRequiredError, CLIENT_ID, REDIRECT_URI, unescapeJsUrl };
+module.exports = { AuthManager, RefreshRejectedError, MfaRequiredError, InvalidCredentialsError, LoginActionRequiredError, CLIENT_ID, REDIRECT_URI, unescapeJsUrl };
