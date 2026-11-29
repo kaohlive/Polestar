@@ -52,15 +52,26 @@ All code changes are in `clone_modules/polestar-c3/auth.js`. A new test file is
    uses a small cookie jar that sends a cookie only back to the host (or parent
    domain, when `Domain=` is set) that set it, and drops cookies that are expired
    or have `Max-Age=0`.
-4. **Errors.**
-   - Wrong password on the Keycloak page → `Error('Invalid username or password')`,
-     the same message as before.
-   - Any other Keycloak page after the password (for example a one-time code by
-     SMS or e-mail) → new `MfaRequiredError`, telling the user to sign in once at
-     polestar.com and retry. Entering the code inside Homey is **not** supported.
+4. **Errors** (reworked by the maintainer on top of this PR). Errors the user
+   has to resolve carry `requiresUser = true` and a `code`; the device then stops
+   all automatic login attempts until it is repaired, because retrying would post
+   the password again (more one-time codes sent, or Keycloak's brute-force lockout).
+   - The login form again with an error message (`pageId` `login` + a
+     `kcContext` message of type `error`, in any language) →
+     `InvalidCredentialsError` (`INVALID_CREDENTIALS`). The message still starts
+     with 'Invalid username or password' and adds Keycloak's own text.
+   - A code or second-factor page (`pageId` matching otp / code / authenticator /
+     webauthn / recovery) → `MfaRequiredError` (`MFA_REQUIRED`).
+   - An expired or interrupted login (`error`, `login-page-expired`, `info`) →
+     a plain, retryable `Error` with Keycloak's summary.
+   - Any other page (required actions such as `terms`, `login-update-password`,
+     `login-verify-email`, or unknown ones) → `LoginActionRequiredError`
+     (`LOGIN_STEP`): sign in once at polestar.com, then repair.
    - Other failures include the HTTP status and the Keycloak page id. When no code
      is found, only the host and path are reported, never the query string, so
-     session identifiers do not end up in logs.
+     session identifiers do not end up in logs. An OAuth `error` /
+     `error_description` in the final redirect is reported; a `state` that does
+     not match the request is rejected.
 5. **The old PingFederate flow is unchanged** and is still used when the login
    page has no `kcContext`.
 6. **Unchanged:** client id, redirect URI, scopes, PKCE, token exchange, token
@@ -68,7 +79,11 @@ All code changes are in `clone_modules/polestar-c3/auth.js`. A new test file is
 7. **Exports.** `MfaRequiredError` and `unescapeJsUrl` are now exported (the
    latter for tests).
 
-The app version in `app.json` is **not** bumped. That is left to the maintainer.
+8. **Follow-up by the maintainer:** the old PingFederate path now goes through
+   the same request helper (cookies per host, timeout on every request, relative
+   resume URL resolved against the page), a redirect without `Location` fails
+   clearly, and gRPC decompression is capped at 4 MB per message with unary calls
+   decoding only the frame they use.
 
 ## How it was tested
 
@@ -97,20 +112,21 @@ The app version in `app.json` is **not** bumped. That is left to the maintainer.
   Those paths will still fail to log in. Fixing them needs a change in that
   separate repository.
 - **One-time codes are not supported.** If Polestar asks for one, the login stops
-  with `MfaRequiredError`. Pairing and repair in `drivers/vehicle/driver.js` do
-  not look at the error type: the user only sees the usual "login failed" result,
-  and the explanation is written to the app log. Showing a dedicated, translated
-  hint in the pairing view (as the Home Assistant PR's follow-up commit does for
-  its config flow) is left for a separate change.
+  with `MfaRequiredError`. The device becomes unavailable with a "sign in at
+  polestar.com first, then repair" message and stops retrying; pairing and repair
+  show the reason in an alert (English only).
 - **Fragile by nature.** The fix depends on the current HTML of Polestar's
   Keycloak page (`"loginAction"` and `"pageId"` inside `kcContext`) and on the
   current redirect chain. Polestar can change either at any time without notice.
 - **Minimal cookie jar.** It ignores the `Path`, `Secure` and `SameSite`
   attributes and does not limit the number of cookies. That is enough for this
   short login exchange but is not a general-purpose implementation.
-- **The Terms & Conditions step** (`uid` in the redirect) is handled only on the
-  old PingFederate path, as before. If Polestar shows a terms page inside
-  Keycloak, it will surface as an `MfaRequiredError` naming that page id.
+- **The Terms & Conditions step.** PingFederate's step (a redirect with `uid`
+  and no `code`) is answered on both paths by posting `pf.submit` to the resume
+  endpoint. On the Keycloak path that endpoint is the last `/resume/` URL seen in
+  the redirect chain; this has only been tested against the simulated server. A
+  terms page shown by Keycloak itself (`pageId` `terms`) is not accepted
+  automatically: it surfaces as `LoginActionRequiredError`.
 
 ## If you change this later
 

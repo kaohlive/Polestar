@@ -52,7 +52,9 @@
 					return;
 				}
 				Homey.hideLoadingOverlay();
-				if (reason === 'no_vehicles') {
+				if (reason === 'action_required') {
+					Homey.alert("Polestar ID needs an extra step before this app can sign in: " + (result.message || '') + "");
+				} else if (reason === 'no_vehicles') {
 					Homey.alert("Login succeeded but no vehicles were returned for this account. Are you signed in with the right Polestar ID? Try again in a minute — Polestar's backend can briefly return an empty list.");
 				} else {
 					Homey.alert("Login validation failed — check your e-mail address and password and try again.");

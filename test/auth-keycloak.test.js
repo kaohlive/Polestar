@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const axios = require('axios');
 
-const { AuthManager, MfaRequiredError, REDIRECT_URI, unescapeJsUrl } = require('../clone_modules/polestar-c3/auth');
+const { AuthManager, MfaRequiredError, InvalidCredentialsError, LoginActionRequiredError, REDIRECT_URI, unescapeJsUrl } = require('../clone_modules/polestar-c3/auth');
 
 const PING = 'https://polestarid.eu.polestar.com';
 const KC = 'https://auth.polestar.com';
@@ -33,7 +33,13 @@ function kcPage(pageId, summary = null) {
 
 /** Fake identity provider: PingFederate -> Keycloak -> PingFederate -> app redirect. */
 class FakePolestarId {
-    constructor({ password = 'secret', afterPassword = null, legacy = false } = {}) {
+    constructor({ password = 'secret', afterPassword = null, legacy = false, wrongPasswordText = 'Invalid username or password.', terms = false, returnState = null, appError = null } = {}) {
+        this.wrongPasswordText = wrongPasswordText;
+        this.terms = terms; // PingFederate T&C step after the Keycloak login
+        this.termsAccepted = false;
+        this.returnState = returnState; // override the state in the final redirect
+        this.appError = appError; // final redirect carries ?error= instead of a code
+        this.loginPosts = 0;
         this.password = password;
         this.afterPassword = afterPassword; // e.g. "login-otp" to simulate 2FA
         this.legacy = legacy;
@@ -79,8 +85,9 @@ class FakePolestarId {
             assert.equal(url.searchParams.get('session_code'), 'abc');
             assert.equal(url.searchParams.get('tab_id'), 'tab-1');
             this.loginForm = Object.fromEntries(form);
+            this.loginPosts++;
             if (form.get('password') !== this.password) {
-                return res(200, kcPage('login', 'Invalid username or password.'));
+                return res(200, kcPage('login', this.wrongPasswordText));
             }
             if (this.afterPassword) return res(200, kcPage(this.afterPassword));
             return res(302, '', { location: `${PING}/sp/abc/cb.openid?code=kc-code&state=kc` });
@@ -94,7 +101,14 @@ class FakePolestarId {
             return res(302, '', { location: `${REDIRECT_URI}?code=app-code&state=${this.state}` });
         }
         if (url.pathname.endsWith('/resume/as/authorization.ping')) {
-            return res(302, '', { location: `${REDIRECT_URI}?code=app-code&state=${this.state}` });
+            if (method === 'post' && form.get('pf.submit') === 'true') {
+                assert.equal(form.get('subject'), 'uid-1');
+                this.termsAccepted = true;
+            } else if (this.terms && !this.termsAccepted) {
+                return res(302, '', { location: `${PING}/as/terms.ping?uid=uid-1` });
+            }
+            if (this.appError) return res(302, '', { location: `${REDIRECT_URI}?error=${this.appError}&error_description=nope&state=${this.state}` });
+            return res(302, '', { location: `${REDIRECT_URI}?code=app-code&state=${this.returnState || this.state}` });
         }
         if (url.pathname === '/as/token.oauth2') {
             assert.equal(form.get('code'), 'app-code');
@@ -159,4 +173,70 @@ test('the old PingFederate form still works', async (t) => {
 
 test('unescapeJsUrl', () => {
     assert.equal(unescapeJsUrl('https:\\/\\/a.b\\/c?x=1&amp;y=2'), 'https://a.b/c?x=1&y=2');
+});
+
+test('a translated wrong-password page is still a credentials error, and stops retries', async (t) => {
+    install(t, new FakePolestarId({ wrongPasswordText: 'Ugyldig brukernavn eller passord.' }));
+    await assert.rejects(
+        new AuthManager().authenticate('user@example.com', 'wrong'),
+        (err) => err instanceof InvalidCredentialsError && err.requiresUser
+            && /^Invalid username or password/.test(err.message) && /Ugyldig/.test(err.message),
+    );
+});
+
+test('a one-time code request is not retried on the same session', async (t) => {
+    const server = install(t, new FakePolestarId({ afterPassword: 'login-otp' }));
+    const events = [];
+    const auth = new AuthManager({ onEvent: (type, detail) => events.push({ type, detail }) });
+    await assert.rejects(auth.authenticate('user@example.com', 'secret'), MfaRequiredError);
+    await assert.rejects(auth._passwordLogin('again', 'runtime'), MfaRequiredError);
+    assert.equal(server.loginPosts, 1, 'the password is posted once, not on every retry');
+    assert.equal(events[0].detail.code, 'MFA_REQUIRED');
+    assert.equal(events[0].detail.requiresUser, true);
+});
+
+test('an expired Keycloak page is transient, not a one-time code', async (t) => {
+    install(t, new FakePolestarId({ afterPassword: 'login-page-expired' }));
+    await assert.rejects(
+        new AuthManager().authenticate('user@example.com', 'secret'),
+        (err) => !err.requiresUser && /login-page-expired/.test(err.message) && !(err instanceof MfaRequiredError),
+    );
+});
+
+test('a required action (update password) asks the user to act, not for a code', async (t) => {
+    install(t, new FakePolestarId({ afterPassword: 'login-update-password' }));
+    await assert.rejects(
+        new AuthManager().authenticate('user@example.com', 'secret'),
+        (err) => err instanceof LoginActionRequiredError && !(err instanceof MfaRequiredError)
+            && err.code === 'LOGIN_STEP' && /login-update-password/.test(err.message),
+    );
+});
+
+test('the terms step after a Keycloak login is accepted at the resume endpoint', async (t) => {
+    const server = install(t, new FakePolestarId({ terms: true }));
+    const auth = new AuthManager();
+    await auth.authenticate('user@example.com', 'secret');
+    assert.equal(server.termsAccepted, true);
+    assert.equal(auth.accessToken, 'at');
+});
+
+test('a final redirect with a foreign state is rejected', async (t) => {
+    install(t, new FakePolestarId({ returnState: 'someone-else' }));
+    await assert.rejects(new AuthManager().authenticate('user@example.com', 'secret'), /state does not match/);
+});
+
+test('an OAuth error in the final redirect is reported with its reason', async (t) => {
+    install(t, new FakePolestarId({ appError: 'access_denied' }));
+    await assert.rejects(new AuthManager().authenticate('user@example.com', 'secret'), /access_denied: nope/);
+});
+
+test('the old PingFederate form sends its cookies and uses a timeout', async (t) => {
+    const server = install(t, new FakePolestarId({ legacy: true }));
+    const seen = [];
+    const realPost = axios.post;
+    axios.post = async (url, body, config) => { seen.push(config.timeout); return realPost(url, body, config); };
+    await new AuthManager().authenticate('user@example.com', 'secret');
+    const post = server.requests.find((r) => r.path === '/as/tok/resume/as/authorization.ping');
+    assert.equal(post.cookie, 'PF=pf1');
+    assert.ok(seen.every((ms) => ms > 0), 'every POST has a timeout');
 });

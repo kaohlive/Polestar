@@ -29,17 +29,23 @@
 	var saveElement = document.getElementById('save');
 
 	saveElement.addEventListener('click', function(e) {
+		// The button sits in a <form>: without this the browser also submits
+		// the form and reloads the view, which left a blank page.
+		e.preventDefault();
 		Homey.showLoadingOverlay();
 		Homey.emit('testlogin', {
 			'username': usernameElement.value,
 			'password': passwordElement.value
 		}).then(function(result) {
 			console.log('Testcomplete result: ' + result);
-			if (result) {
-				Homey.hideLoadingOverlay();
-				Homey.done();
+			Homey.hideLoadingOverlay();
+			if (result === true) {
+				Homey.alert("Login successful. You can close this page.", 'info', function() {
+					Homey.done();
+				});
+			} else if (result && result.reason === 'action_required') {
+				Homey.alert("Polestar ID needs an extra step before this app can sign in: " + (result.message || ''));
 			} else {
-				Homey.hideLoadingOverlay();
 				Homey.alert("Login validation failed, check your credentials or try again.");
 			}
 		});

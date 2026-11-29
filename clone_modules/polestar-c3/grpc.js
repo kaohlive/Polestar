@@ -23,19 +23,29 @@ function frameMessage(payload) {
  * wire type 7 and decoding fails with "Unknown wire type 7", even though the
  * car has already carried out the command.
  */
+// Vehicle-state messages are a few KB; this only stops a malformed or hostile
+// frame from inflating into something that stalls Homey's event loop.
+const MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024;
+
 function decodeFramePayload(flag, payload, encoding) {
     if (flag === 0) return payload;
     const enc = String(encoding || 'gzip').toLowerCase();
-    if (enc === 'gzip') return zlib.gunzipSync(payload);
-    if (enc === 'deflate') return zlib.inflateSync(payload);
+    const opts = { maxOutputLength: MAX_DECOMPRESSED_BYTES };
+    if (enc === 'gzip') return zlib.gunzipSync(payload, opts);
+    if (enc === 'deflate') return zlib.inflateSync(payload, opts);
     if (enc === 'identity') return payload;
     throw new Error(`Unsupported gRPC message encoding: ${enc}`);
 }
 
-function parseFrames(buf, encoding) {
+/**
+ * Split a gRPC body into message payloads.
+ * @param {number} [limit] stop after this many messages — a unary call only
+ *        uses the first, so a broken later frame must not fail the call.
+ */
+function parseFrames(buf, encoding, limit = Infinity) {
     const messages = [];
     let pos = 0;
-    while (pos + 5 <= buf.length) {
+    while (pos + 5 <= buf.length && messages.length < limit) {
         const compressed = buf[pos];
         const len = buf.readUInt32BE(pos + 1);
         if (pos + 5 + len > buf.length) break;
@@ -136,7 +146,7 @@ function unaryUnary(session, method, requestBytes, metadata = {}, { timeoutMs = 
             }
             let frames;
             try {
-                frames = parseFrames(body, respHeaders && respHeaders['grpc-encoding']);
+                frames = parseFrames(body, respHeaders && respHeaders['grpc-encoding'], 1);
             } catch (err) {
                 finish(reject, new Error(`gRPC ${method}: ${err.message}`));
                 return;

@@ -11,6 +11,12 @@ function Polestar(email, password, homey) {
     return new Client(email, password);
 }
 
+/** 'action_required' when Polestar ID wants the user to do something first
+ *  (one-time code, terms, required action); 'login_failed' otherwise. */
+function loginFailureReason(err) {
+    return err && err.requiresUser && err.code !== 'INVALID_CREDENTIALS' ? 'action_required' : 'login_failed';
+}
+
 class Vehicle extends Driver {
     async onInit() {
         this.homey.app.log('Polestar Driver has been initialized', 'Polestar Driver', 'DEBUG');
@@ -139,7 +145,9 @@ class Vehicle extends Driver {
                     if (legacy.ok) {
                         this.homey.settings.set('c3_backend_disabled', true);
                         this.homey.app.log('Repair: C3 returned no vehicles; legacy backend found ' + legacy.count + '. Switching to legacy.', 'Polestar Driver');
-                        await session.nextView();
+                        if (device && typeof device.onCredentialsChanged === 'function') {
+                            device.onCredentialsChanged().catch(() => {});
+                        }
                         return true;
                     }
                     return false;
@@ -147,10 +155,14 @@ class Vehicle extends Driver {
                 if (device && typeof device.onCredentialsChanged === 'function') {
                     device.onCredentialsChanged().catch(() => {});
                 }
-                await session.nextView();
+                // No session.nextView(): repair has a single view, and moving past
+                // it left a blank page instead of letting the view call Homey.done().
                 return true;
             } catch (err) {
                 this.homey.app.log('Credential test failed:', 'Polestar Driver', 'ERROR', err);
+                // Something the user must do first (one-time code, terms, wrong
+                // password): hand the reason to the view instead of a generic error.
+                if (err && err.requiresUser) return { ok: false, reason: loginFailureReason(err), message: err.message };
                 return false;
             }
         });
@@ -236,7 +248,7 @@ class Vehicle extends Driver {
                 await polestar.login();
             } catch (err) {
                 this.homey.app.log('Credential test failed:', 'Polestar Driver', 'ERROR', err);
-                return { ok: false, reason: 'login_failed' };
+                return { ok: false, reason: loginFailureReason(err), message: err && err.requiresUser ? err.message : null };
             }
             let vehicles;
             try {
