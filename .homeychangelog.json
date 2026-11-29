@@ -233,5 +233,10 @@
     "en": "Login works again after Polestar moved to a new sign-in page. Locking and unlocking no longer report an error. If Polestar ID needs a one-time code or a wrong password is rejected, the app stops retrying and asks you to repair the device.",
     "nl": "Inloggen werkt weer nu Polestar een nieuwe aanmeldpagina gebruikt. Vergrendelen en ontgrendelen geven geen foutmelding meer. Vraagt Polestar ID om een eenmalige code of klopt het wachtwoord niet, dan stopt de app met opnieuw proberen en vraagt hij je het apparaat te repareren.",
     "no": "Innlogging fungerer igjen etter at Polestar byttet til en ny innloggingsside. Låsing og opplåsing gir ikke lenger feilmelding. Hvis Polestar ID krever en engangskode eller avviser passordet, slutter appen å prøve på nytt og ber deg reparere enheten."
+  },
+  "3.5.3": {
+    "en": "The climate switch no longer flips back off right after you turn it on; it waits for the car to confirm.",
+    "nl": "De klimaatschakelaar springt niet meer terug naar uit direct na het aanzetten; hij wacht tot de auto het bevestigt.",
+    "no": "Klimabryteren hopper ikke lenger tilbake til av rett etter at du slår den på; den venter til bilen bekrefter."
   }
 }

@@ -8,6 +8,11 @@ const EvChargingState = require('../../lib/evChargingState')
 
 const measureInterval = 60000;
 const DATA_PORTAL_INTERVAL = 5 * 60 * 1000;
+// After a climate start/stop the car takes tens of seconds to report the new
+// state. Until it does (or this window ends), a poll that still shows the old
+// state must not flip the tile back.
+const CLIMATE_SETTLE_MS = 2 * 60 * 1000;
+const CLIMATE_REFRESH_DELAYS = [3000, 15000, 45000, 90000];
 const RECONNECT_DELAYS = [2, 5, 15, 30].map((m) => m * 60 * 1000);
 const SESSION_STORE_KEY = 'c3_session';
 
@@ -908,7 +913,17 @@ class PolestarVehicle extends Device {
             if (!cl) return;
             this.homey.app.log('Climate:', this.name, 'DEBUG', cl);
 
-            await this._setBoolAndTrigger('onoff.climate', !!cl.isActive, '_climateStartedTrigger', '_climateStoppedTrigger');
+            // Hold the requested state while the car catches up after a write.
+            // Skipping the update (rather than writing the requested value) keeps
+            // the climate_started/stopped triggers tied to what the car reports.
+            const expected = this._climateExpected;
+            const active = !!cl.isActive;
+            if (expected && active !== expected.value && Date.now() < expected.until) {
+                this.homey.app.log(`Climate: waiting for the car to report ${expected.value ? 'on' : 'off'}`, this.name, 'DEBUG');
+            } else {
+                this._climateExpected = null;
+                await this._setBoolAndTrigger('onoff.climate', active, '_climateStartedTrigger', '_climateStoppedTrigger');
+            }
             // Polestar often encodes temps in tenths of °C. Heuristic: if the raw number
             // is clearly out of human range (<45 assumed to be whole °C, otherwise /10).
             const normalizeTemp = (raw) => {
@@ -1043,19 +1058,19 @@ class PolestarVehicle extends Device {
             steeringWheel:  parse(args.wheel),
         };
         const r = await this._invokeWrite('climateStart', () => this.polestar.climateStart(opts));
-        this._scheduleStateRefresh(['climate']);
+        this._expectClimate(true);
         return r;
     }
     /** Start climate using the defaults from device settings — mirrors the tile toggle. */
     async climateStartSimpleAction() {
         const opts = this._getClimateStartOptions();
         const r = await this._invokeWrite('climateStart', () => this.polestar.climateStart(opts));
-        this._scheduleStateRefresh(['climate']);
+        this._expectClimate(true);
         return r;
     }
     async climateStopAction() {
         const r = await this._invokeWrite('climateStop', () => this.polestar.climateStop());
-        this._scheduleStateRefresh(['climate']);
+        this._expectClimate(false);
         return r;
     }
     async windowsOpenAction() {
@@ -1092,6 +1107,12 @@ class PolestarVehicle extends Device {
             }, delay);
         }
     }
+    /** Remember the climate state just requested and poll until the car reports it. */
+    _expectClimate(value) {
+        this._climateExpected = { value, until: Date.now() + CLIMATE_SETTLE_MS };
+        this._scheduleStateRefresh(['climate'], { delays: CLIMATE_REFRESH_DELAYS });
+    }
+
     _getTargetSocSettingType() {
         const raw = this.getSetting('target_soc_setting_type');
         const n = raw === undefined || raw === null ? 1 : Number(raw);
@@ -1235,9 +1256,7 @@ class PolestarVehicle extends Device {
             } else {
                 await this._invokeWrite('climateStop', () => this.polestar.climateStop());
             }
-            // Climate status (including time_remaining) updates slower than the write ack;
-            // refresh at 3 s for first sync and again at 10 s to catch the server settling.
-            this._scheduleStateRefresh(['climate']);
+            this._expectClimate(!!value);
         });
 
         reg('target_temperature', async (temperature) => {
